@@ -382,7 +382,7 @@ class TikTokWebSessionClient(
                     userId = effectiveUserId,
                     startCursor = startCursor,
                     count = count,
-                    maxPages = maxPages.coerceIn(1, 5),
+                    maxPages = maxPages.coerceIn(1, 6),
                     capturedTemplateJson = capturedJson,
                     fallbackSdkUrl = ScraperConfig.WEBMSSDK_FALLBACK_URL,
                     isDesktopUa = useDesktop,
@@ -1089,7 +1089,7 @@ class TikTokWebSessionClient(
             window.__TT_CAPTURED_FIRST_POST_PAGE ||
             (Array.isArray(window.__TT_CAPTURED_POST_PAGES) && window.__TT_CAPTURED_POST_PAGES.some(p => p && p.itemCount > 0))
           );
-          const waitedEnoughAfterSecUid = secUidFirstSeenAt >= 0 && (i - secUidFirstSeenAt) >= 8;
+          const waitedEnoughAfterSecUid = secUidFirstSeenAt >= 0 && (i - secUidFirstSeenAt) >= 4;
 
           if (result.secUid && (hasCapturedPage || (mssdkReady && waitedEnoughAfterSecUid))) {
             break;
@@ -1131,7 +1131,7 @@ class TikTokWebSessionClient(
               }
             } catch (e) {}
           }
-          await sleep(100);
+          await sleep(75);
         }
         result.domRefs = collectDomRefs();
         return result;
@@ -1196,14 +1196,35 @@ class TikTokWebSessionClient(
           pages.push(res.body);
           try {
             const parsed = JSON.parse(res.body);
-            const hasItems = Array.isArray(parsed.itemList) && parsed.itemList.length > 0;
+            const items = Array.isArray(parsed.itemList) ? parsed.itemList : [];
+            const hasItems = items.length > 0;
             const hasMore = Boolean(parsed.hasMore);
-            const nextVal = parsed.cursor !== undefined && parsed.cursor !== null ? String(parsed.cursor) : '';
-            if (!hasItems || !hasMore || !nextVal || nextVal === '0' || nextVal === nextCur) {
+            const hasMorePrev = Boolean(parsed.hasMorePrevious);
+            let nextVal = parsed.cursor !== undefined && parsed.cursor !== null ? String(parsed.cursor) : '';
+            if ((!hasMore || !nextVal || nextVal === '0') && hasMorePrev && hasItems) {
+              const curMs = Number(nextCur) || 0;
+              let minNonPinned = 0;
+              let minAll = 0;
+              for (const item of items) {
+                const ct = Number((item && (item.createTime || item.create_time)) || 0);
+                if (!ct) continue;
+                const isPinned = Boolean(item.isPinnedItem || item.is_top === 1 || item.isTop);
+                if (!minAll || ct < minAll) minAll = ct;
+                if (!isPinned && (curMs === 0 || ct * 1000 <= curMs)) {
+                  if (!minNonPinned || ct < minNonPinned) minNonPinned = ct;
+                }
+              }
+              const chosenSec = minNonPinned || minAll;
+              if (chosenSec > 0) {
+                const rawMs = chosenSec * 1000;
+                nextVal = String(curMs > 0 && rawMs >= curMs ? Math.max(1, curMs - 1000) : rawMs);
+              }
+            }
+            if (!hasItems || (!hasMore && !hasMorePrev) || !nextVal || nextVal === '0' || nextVal === nextCur) {
               break;
             }
             nextCur = nextVal;
-            await sleep(60);
+            await sleep(40);
           } catch (e) {
             break;
           }
@@ -1506,7 +1527,7 @@ class TikTokWebSessionClient(
             const cParams = new URLSearchParams({
               aid: '1988',
               secUid: ${JSONObject.quote(secUid)},
-              count: String(Math.min(30, Math.max(1, $count))),
+              count: String(Math.min(15, Math.max(1, $count))),
               cursor: String(reqCursor),
               type: '1'
             });

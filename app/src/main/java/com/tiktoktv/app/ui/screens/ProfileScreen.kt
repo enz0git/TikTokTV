@@ -616,6 +616,7 @@ private fun VideoGridThumbnailCard(
             AsyncImage(
                 model = ImageRequest.Builder(context)
                     .data(activeCoverUrl)
+                    .size(360, 560)
                     .crossfade(100)
                     .build(),
                 contentDescription = video.caption,

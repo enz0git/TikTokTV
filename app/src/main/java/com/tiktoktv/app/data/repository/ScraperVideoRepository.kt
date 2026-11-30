@@ -49,6 +49,7 @@ import org.jsoup.nodes.Document
 import java.io.File
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -66,6 +67,8 @@ class ScraperVideoRepository(
     private val blockedEndpointsUntil = ConcurrentHashMap<String, Long>()
     private val pendingProfileRefs = ConcurrentHashMap<String, List<Pair<String, String>>>()
     private val profileFallbackQueues = ConcurrentHashMap<String, ArrayDeque<String>>()
+    private val profileExpectedVideoCounts = ConcurrentHashMap<String, Long>()
+    private val profileLoadedVideoIds = ConcurrentHashMap<String, MutableSet<String>>()
     private val categoryRefPools = ConcurrentHashMap<String, List<Pair<String, String>>>()
     private val secUidByUsername = ConcurrentHashMap<String, String>()
     private val userIdByUsername = ConcurrentHashMap<String, String>()
@@ -1260,31 +1263,45 @@ class ScraperVideoRepository(
     ): Result<UserProfileResult> = withContext(Dispatchers.IO) {
         val cleanUser = username.trim().removePrefix("@")
         val keyLower = cleanUser.lowercase()
-        val cacheKey = "profile_v7_${keyLower}_${cursor ?: "0"}"
+        val cacheKey = "profile_v8_${keyLower}_${cursor ?: "0"}"
         if (!forceRefresh && cursor.isNullOrBlank()) {
             readCachedProfile(cacheKey)?.let { profile ->
-                val expectedTotal = profile.author.videoCount
-                val isFullyLoaded = profile.videos.isNotEmpty() &&
-                    expectedTotal > 0L &&
-                    profile.videos.size >= expectedTotal &&
-                    !profile.hasMore
-                val hasLiveQueue = profile.videos.isNotEmpty() &&
-                    profile.hasMore &&
-                    profileFallbackQueues.containsKey(keyLower)
-                if (isFullyLoaded || hasLiveQueue) {
-                    indexVideos(profile.videos)
-                    return@withContext Result.success(profile)
+                if (!hasExpiredProfileMedia(profile.videos)) {
+                    val expectedTotal = profile.author.videoCount
+                    val isFullyLoaded = profile.videos.isNotEmpty() &&
+                        expectedTotal > 0L &&
+                        profile.videos.size >= expectedTotal &&
+                        !profile.hasMore
+                    val hasSelfContainedCreatorNext = profile.videos.isNotEmpty() &&
+                        profile.hasMore &&
+                        profile.nextCursor?.startsWith("creator:") == true
+                    val hasLiveQueue = profile.videos.isNotEmpty() &&
+                        profile.hasMore &&
+                        profileFallbackQueues.containsKey(keyLower)
+                    if (isFullyLoaded || hasSelfContainedCreatorNext || hasLiveQueue) {
+                        indexVideos(profile.videos)
+                        profileLoadedVideoIds.remove(keyLower)
+                        profileExpectedVideoCounts.remove(keyLower)
+                        recordProfileLoadedVideos(keyLower, profile.videos, expectedTotal)
+                        if (profile.author.secUid.isNotBlank()) {
+                            secUidByUsername[keyLower] = profile.author.secUid
+                        }
+                        return@withContext Result.success(profile)
+                    }
                 }
             }
         } else if (!forceRefresh) {
             readCachedProfile(cacheKey)?.let { profile ->
-                val refsOk = cursor?.startsWith("refs_") != true || pendingProfileRefs.containsKey(keyLower)
-                val queueOk = profile.hasMore == false ||
-                    !profile.nextCursor.isNullOrBlank() ||
-                    profileFallbackQueues.containsKey(keyLower)
-                if (profile.videos.isNotEmpty() && refsOk && queueOk) {
-                    indexVideos(profile.videos)
-                    return@withContext Result.success(profile)
+                if (!hasExpiredProfileMedia(profile.videos)) {
+                    val refsOk = cursor?.startsWith("refs_") != true || pendingProfileRefs.containsKey(keyLower)
+                    val queueOk = profile.hasMore == false ||
+                        !profile.nextCursor.isNullOrBlank() ||
+                        profileFallbackQueues.containsKey(keyLower)
+                    if (profile.videos.isNotEmpty() && refsOk && queueOk) {
+                        indexVideos(profile.videos)
+                        recordProfileLoadedVideos(keyLower, profile.videos, profile.author.videoCount)
+                        return@withContext Result.success(profile)
+                    }
                 }
             }
         }
@@ -1295,9 +1312,10 @@ class ScraperVideoRepository(
                 ?: throw ScraperException(noVideosMessage("Unable to load profile @$cleanUser."))
             indexVideos(profile.videos)
             val expectedTotal = profile.author.videoCount
-            val shouldCache = profile.videos.isNotEmpty() && (
+            val shouldCache = profile.videos.isNotEmpty() && !hasExpiredProfileMedia(profile.videos) && (
                 (cursor != null && !cursor.startsWith("refs_")) ||
-                    (!profile.hasMore && expectedTotal > 0L && profile.videos.size >= expectedTotal)
+                    (!profile.hasMore && expectedTotal > 0L && profile.videos.size >= expectedTotal) ||
+                    (profile.hasMore && profile.nextCursor?.startsWith("creator:") == true)
                 )
             if (shouldCache) {
                 saveCachedProfile(cacheKey, profile)
@@ -1357,6 +1375,43 @@ class ScraperVideoRepository(
         null
     }
 
+    private fun hasExpiredProfileMedia(videos: List<VideoItem>): Boolean =
+        videos.any { v ->
+            (v.coverUrl.isNotBlank() && isTikTokUrlExpired(v.coverUrl)) ||
+                (v.videoUrl.isNotBlank() && isTikTokUrlExpired(v.videoUrl))
+        }
+
+    private fun recordProfileLoadedVideos(
+        keyLower: String,
+        videos: List<VideoItem>,
+        expectedCount: Long = 0L
+    ) {
+        if (expectedCount > 0L) {
+            profileExpectedVideoCounts.merge(keyLower, expectedCount, ::maxOf)
+        }
+        if (videos.isNotEmpty()) {
+            val set = profileLoadedVideoIds.getOrPut(keyLower) {
+                Collections.newSetFromMap(ConcurrentHashMap())
+            }
+            videos.forEach { set.add(it.id) }
+        }
+    }
+
+    private fun hasReachedExpectedProfileVideos(keyLower: String): Boolean {
+        val expected = profileExpectedVideoCounts[keyLower] ?: return false
+        if (expected <= 0L) return false
+        val loaded = profileLoadedVideoIds[keyLower]?.size ?: 0
+        if (loaded <= 0) return false
+        if (loaded >= expected) return true
+        // Allow small delta on large profiles for private/deleted/region-locked items counted in stats.videoCount
+        val tolerance = when {
+            expected <= 15L -> 0L
+            expected <= 60L -> 2L
+            else -> (expected * 0.05).toLong().coerceIn(3L, 12L)
+        }
+        return loaded >= (expected - tolerance)
+    }
+
     private fun aliasProfileState(
         primaryKeyLower: String,
         resolvedUsername: String,
@@ -1380,17 +1435,30 @@ class ScraperVideoRepository(
         if (altKey.isNotBlank() && altKey != "creator" && altKey != primaryKeyLower) {
             pendingProfileRefs[primaryKeyLower]?.let { pendingProfileRefs[altKey] = it }
             profileFallbackQueues[primaryKeyLower]?.let { profileFallbackQueues[altKey] = it }
+            profileExpectedVideoCounts[primaryKeyLower]?.let { profileExpectedVideoCounts[altKey] = it }
+            profileLoadedVideoIds[primaryKeyLower]?.let { profileLoadedVideoIds[altKey] = it }
         }
     }
 
-    private fun popNextProfileStage(keyLower: String, finishedCursor: String? = null): String? {
+    private fun popNextProfileStage(
+        keyLower: String,
+        finishedCursor: String? = null,
+        skipFallbacksIfComplete: Boolean = true
+    ): String? {
         val queue = profileFallbackQueues[keyLower] ?: return null
+        val complete = skipFallbacksIfComplete && hasReachedExpectedProfileVideos(keyLower)
         synchronized(queue) {
             while (queue.isNotEmpty()) {
                 val candidate = queue.removeFirst()
-                if (candidate.isNotBlank() && candidate != finishedCursor) {
-                    return candidate
+                if (candidate.isBlank() || candidate == finishedCursor) continue
+                if (complete &&
+                    (candidate.startsWith("wv:") ||
+                        candidate.startsWith("mirror:") ||
+                        candidate.startsWith("refs_"))
+                ) {
+                    continue
                 }
+                return candidate
             }
             return null
         }
@@ -1406,7 +1474,7 @@ class ScraperVideoRepository(
         val hintAuthor = authorHintByUsername[keyLower]
         val activeRegion = prefs.getSettings().contentRegion
 
-        // 0. Paginate all uploaded creator videos via direct TikTok /api/creator/item_list/
+        // 0. Paginate all uploaded creator videos via fast batched /api/creator/item_list/ (count=15 per page)
         if (!cursor.isNullOrBlank() && cursor.startsWith("creator:")) {
             val creatorCursor = cursor.removePrefix("creator:")
             var effectiveSecUid = secUidByUsername[keyLower]
@@ -1426,26 +1494,26 @@ class ScraperVideoRepository(
                 }
             }
 
-            val page = if (effectiveSecUid.isNotBlank()) {
-                fetchTikTokCreatorItemList(
+            val batch = if (effectiveSecUid.isNotBlank()) {
+                fetchTikTokCreatorItemListBatch(
                     secUid = effectiveSecUid,
                     username = clean,
-                    cursor = creatorCursor,
-                    count = ScraperConfig.PROFILE_CREATOR_PAGE_SIZE,
+                    startCursor = creatorCursor,
+                    maxPages = ScraperConfig.PROFILE_CREATOR_BATCH_PAGES,
                     forceNetwork = forceNetwork
                 )
             } else {
-                FeedPage(emptyList(), null, false)
+                CreatorBatchResult(emptyList(), null, hasMore = false, apiSucceeded = false)
             }
 
-            if (page.videos.isNotEmpty()) {
+            if (batch.videos.isNotEmpty()) {
                 val baseAuthor = hintAuthor ?: htmlAuthorFallback ?: Author(
                     id = userIdByUsername[keyLower]?.ifBlank { clean } ?: clean,
                     username = clean,
                     displayName = clean,
                     secUid = effectiveSecUid
                 )
-                val firstCreatorAuthor = page.videos.firstOrNull {
+                val firstCreatorAuthor = batch.videos.firstOrNull {
                     it.author.username != "creator" && it.author.avatarUrl.isNotBlank()
                 }?.author
                 val resolvedAuthor = Author(
@@ -1461,13 +1529,14 @@ class ScraperVideoRepository(
                     likesCount = maxOf(baseAuthor.likesCount, firstCreatorAuthor?.likesCount ?: 0L),
                     videoCount = maxOf(baseAuthor.videoCount, firstCreatorAuthor?.videoCount ?: 0L)
                 )
-                val fixedVideos = page.videos.map { item ->
+                val fixedVideos = batch.videos.map { item ->
                     if (item.author.username == "creator" || item.author.avatarUrl.isBlank()) {
                         item.copy(author = resolvedAuthor)
                     } else item
                 }
-                val hasNext = page.hasMore && !page.nextCursor.isNullOrBlank() && page.nextCursor != creatorCursor
-                val nextStage = if (hasNext) "creator:${page.nextCursor}" else popNextProfileStage(keyLower, cursor)
+                recordProfileLoadedVideos(keyLower, fixedVideos, resolvedAuthor.videoCount)
+                val hasNext = batch.hasMore && !batch.nextCursor.isNullOrBlank() && batch.nextCursor != creatorCursor
+                val nextStage = if (hasNext) "creator:${batch.nextCursor}" else popNextProfileStage(keyLower, cursor)
                 return@coroutineScope UserProfileResult(
                     author = resolvedAuthor,
                     videos = fixedVideos,
@@ -1476,14 +1545,31 @@ class ScraperVideoRepository(
                 )
             }
 
-            // Secondary fallback if /api/creator/item_list/ returned empty on a later page
+            // If /api/creator/item_list/ returned HTTP 200 with hasMorePrevious=false cleanly, skip heavy WebView if complete
+            if (batch.apiSucceeded && !batch.hasMore) {
+                val baseAuthor = hintAuthor ?: htmlAuthorFallback ?: Author(
+                    id = userIdByUsername[keyLower]?.ifBlank { clean } ?: clean,
+                    username = clean,
+                    displayName = clean,
+                    secUid = effectiveSecUid
+                )
+                val nextStage = popNextProfileStage(keyLower, cursor)
+                return@coroutineScope UserProfileResult(
+                    author = baseAuthor,
+                    videos = emptyList(),
+                    nextCursor = nextStage,
+                    hasMore = nextStage != null
+                )
+            }
+
+            // Secondary fallback if /api/creator/item_list/ failed on a later page
             val fallbackResp = runCatching {
                 webSessionClient.fetchUserPostsPage(
                     username = clean,
                     secUidHint = effectiveSecUid,
                     userIdHint = userIdByUsername[keyLower].orEmpty(),
                     cursor = creatorCursor,
-                    count = ScraperConfig.PROFILE_CREATOR_PAGE_SIZE,
+                    count = ScraperConfig.PROFILE_WEB_PAGE_SIZE,
                     forceReload = false,
                     regionCode = activeRegion.code,
                     timeZone = activeRegion.timeZone
@@ -1492,25 +1578,27 @@ class ScraperVideoRepository(
             val fallbackRoot = fallbackResp?.rawApiJson?.let { raw -> runCatching { JSONObject(raw) }.getOrNull() }
             val fallbackArr = fallbackRoot?.optJSONArray("itemList")
             val fallbackVideos = if (fallbackArr != null && fallbackArr.length() > 0) {
-                parseTikTokJsonArray(fallbackArr)
+                parseTikTokJsonArray(fallbackArr, allowCoverOnly = true)
             } else emptyList()
             val nextCursorApi = fallbackRoot?.optCleanString("cursor").orEmpty()
-            val minFallbackSec = fallbackVideos.mapNotNull { it.createdAt.takeIf { ts -> ts > 0L } }.minOrNull()
+            val minFallbackSec = fallbackArr?.let { extractMinNonPinnedCreateSec(it, creatorCursor.toLongOrNull() ?: 0L) }
+                ?: fallbackVideos.mapNotNull { it.createdAt.takeIf { ts -> ts > 0L } }.minOrNull()
             val hasMorePrevFb = fallbackRoot?.optBoolean("hasMorePrevious", false) == true
             val hasMorePostFb = fallbackRoot?.optBoolean("hasMore", false) == true
+            val fbAuthor = fallbackVideos.firstOrNull { it.author.username != "creator" }?.author
+                ?: hintAuthor
+                ?: Author(id = clean, username = clean, displayName = clean, secUid = effectiveSecUid)
+            recordProfileLoadedVideos(keyLower, fallbackVideos, fbAuthor.videoCount)
             val nextPrefixCursor = when {
                 fallbackVideos.isNotEmpty() && hasMorePrevFb && minFallbackSec != null -> {
                     val rawMs = minFallbackSec * 1000L
-                    val ms = (if (rawMs.toString() == creatorCursor) rawMs - 1L else rawMs).toString()
+                    val ms = (if (rawMs.toString() == creatorCursor) rawMs - 1000L else rawMs).coerceAtLeast(1L).toString()
                     if (ms != creatorCursor) "creator:$ms" else popNextProfileStage(keyLower, cursor)
                 }
                 hasMorePostFb && nextCursorApi.isNotBlank() && nextCursorApi != creatorCursor ->
                     "wv:$nextCursorApi"
                 else -> popNextProfileStage(keyLower, cursor)
             }
-            val fbAuthor = fallbackVideos.firstOrNull { it.author.username != "creator" }?.author
-                ?: hintAuthor
-                ?: Author(id = clean, username = clean, displayName = clean, secUid = effectiveSecUid)
             return@coroutineScope UserProfileResult(
                 author = fbAuthor,
                 videos = fallbackVideos.map { item ->
@@ -1534,7 +1622,7 @@ class ScraperVideoRepository(
                 userIdHint = cachedUserId,
                 startCursor = wvCursor,
                 count = ScraperConfig.PROFILE_WEB_PAGE_SIZE,
-                maxPages = 3,
+                maxPages = ScraperConfig.PROFILE_WEB_BATCH_PAGES,
                 forceReload = false,
                 regionCode = activeRegion.code,
                 timeZone = activeRegion.timeZone
@@ -1546,7 +1634,7 @@ class ScraperVideoRepository(
                     userIdHint = cachedUserId,
                     startCursor = wvCursor,
                     count = ScraperConfig.PROFILE_WEB_PAGE_SIZE,
-                    maxPages = 3,
+                    maxPages = ScraperConfig.PROFILE_WEB_BATCH_PAGES,
                     forceReload = true,
                     regionCode = activeRegion.code,
                     timeZone = activeRegion.timeZone
@@ -1577,13 +1665,19 @@ class ScraperVideoRepository(
             var apiHasMore = false
             var apiHasMorePrev = false
             var nextRawCursor = ""
+            var minWvNonPinnedSec: Long? = null
 
             batchResp?.rawPages.orEmpty().forEach { rawJson ->
                 val pageRoot = runCatching { JSONObject(rawJson) }.getOrNull() ?: return@forEach
                 lastRoot = pageRoot
                 val arr = pageRoot.optJSONArray("itemList")
                 if (arr != null && arr.length() > 0) {
-                    parseTikTokJsonArray(arr).filter { v ->
+                    val pageMinSec = extractMinNonPinnedCreateSec(arr, 0L)
+                    val currentMin = minWvNonPinnedSec
+                    if (pageMinSec != null && (currentMin == null || pageMinSec < currentMin)) {
+                        minWvNonPinnedSec = pageMinSec
+                    }
+                    parseTikTokJsonArray(arr, allowCoverOnly = true).filter { v ->
                         allowed.any { it.equals(v.author.username, ignoreCase = true) } ||
                             (effectiveSecUid.isNotBlank() && v.author.secUid == effectiveSecUid) ||
                             v.author.username == "creator"
@@ -1625,7 +1719,7 @@ class ScraperVideoRepository(
                 }
             }
 
-            // If WebView pagination stopped on a non-zero cursor, also try direct /api/creator/item_list/ from the oldest item
+            // If WebView pagination stopped, also try direct /api/creator/item_list/ (count=15) from the oldest item
             var creatorFallbackNext: String? = null
             if (!hasNextWeb && parsedVideosRaw.isEmpty() && effectiveSecUid.isNotBlank()) {
                 val creatorCursorTry = if (wvCursor == "0") "0" else {
@@ -1634,11 +1728,11 @@ class ScraperVideoRepository(
                         ?.minOrNull()
                     if (oldestExistingSec != null) (oldestExistingSec * 1000L).toString() else wvCursor
                 }
-                val creatorFallback = fetchTikTokCreatorItemList(
+                val creatorFallback = fetchTikTokCreatorItemListBatch(
                     secUid = effectiveSecUid,
                     username = clean,
-                    cursor = creatorCursorTry,
-                    count = ScraperConfig.PROFILE_CREATOR_PAGE_SIZE,
+                    startCursor = creatorCursorTry,
+                    maxPages = ScraperConfig.PROFILE_CREATOR_BATCH_PAGES,
                     forceNetwork = forceNetwork
                 )
                 if (creatorFallback.videos.isNotEmpty()) {
@@ -1647,14 +1741,6 @@ class ScraperVideoRepository(
                         creatorFallbackNext = "creator:${creatorFallback.nextCursor}"
                     }
                 }
-            }
-
-            val minWvSec = parsedVideosRaw.mapNotNull { it.createdAt.takeIf { ts -> ts > 0L } }.minOrNull()
-            val nextStage = when {
-                hasNextWeb -> "wv:$nextRawCursor"
-                !creatorFallbackNext.isNullOrBlank() -> creatorFallbackNext
-                apiHasMorePrev && minWvSec != null -> "creator:${minWvSec * 1000L}"
-                else -> popNextProfileStage(keyLower, cursor)
             }
 
             val resolvedAuthor = parsedVideosRaw.firstOrNull { it.author.username != "creator" }?.author
@@ -1670,6 +1756,16 @@ class ScraperVideoRepository(
                 if (item.author.username == "creator" || item.author.avatarUrl.isBlank()) {
                     item.copy(author = resolvedAuthor)
                 } else item
+            }
+            recordProfileLoadedVideos(keyLower, parsedVideos, resolvedAuthor.videoCount)
+
+            val minWvSec = minWvNonPinnedSec
+                ?: parsedVideosRaw.mapNotNull { it.createdAt.takeIf { ts -> ts > 0L } }.minOrNull()
+            val nextStage = when {
+                hasNextWeb -> "wv:$nextRawCursor"
+                !creatorFallbackNext.isNullOrBlank() -> creatorFallbackNext
+                apiHasMorePrev && minWvSec != null -> "creator:${minWvSec * 1000L}"
+                else -> popNextProfileStage(keyLower, cursor)
             }
 
             return@coroutineScope UserProfileResult(
@@ -1688,12 +1784,13 @@ class ScraperVideoRepository(
             val videos = if (slice.isNotEmpty()) hydrateVideoRefs(slice) else emptyList()
             val nextOffset = offset + slice.size
             val hasMoreRefs = slice.isNotEmpty() && nextOffset < allRefs.size
-            val nextStage = if (hasMoreRefs) "refs_$nextOffset" else popNextProfileStage(keyLower, cursor)
             val author = videos.firstOrNull()?.author ?: hintAuthor ?: Author(
                 id = clean,
                 username = clean,
                 displayName = clean
             )
+            recordProfileLoadedVideos(keyLower, videos, author.videoCount)
+            val nextStage = if (hasMoreRefs) "refs_$nextOffset" else popNextProfileStage(keyLower, cursor)
             return@coroutineScope UserProfileResult(
                 author = author,
                 videos = videos,
@@ -1713,12 +1810,10 @@ class ScraperVideoRepository(
                     (cachedSecUid.isNotBlank() && v.author.secUid == cachedSecUid) ||
                     v.author.username == "creator"
             }
-            val author = ownVideos.firstOrNull { it.author.username != "creator" }?.author ?: hintAuthor ?: Author(
-                id = clean,
-                username = clean,
-                displayName = clean,
-                secUid = cachedSecUid
-            )
+            val author = ownVideos.firstOrNull { it.author.username != "creator" }?.author
+                ?: hintAuthor
+                ?: Author(id = clean, username = clean, displayName = clean, secUid = cachedSecUid)
+            recordProfileLoadedVideos(keyLower, ownVideos, author.videoCount)
             val hasNextMirror = page.hasMore && !page.nextCursor.isNullOrBlank() && page.nextCursor != mirrorCursor && ownVideos.isNotEmpty()
             val nextStage = if (hasNextMirror) "mirror:${page.nextCursor}" else popNextProfileStage(keyLower, cursor)
             return@coroutineScope UserProfileResult(
@@ -1734,10 +1829,12 @@ class ScraperVideoRepository(
         }
 
         // Initial profile load (cursor == null):
-        // Run HTML SSR + /embed/@user + tikwm /user/info + tikwm /user/posts (and /api/creator/item_list/ if secUid known) in parallel!
+        // Fast Phase 1: HTML SSR + /api/creator/item_list/ (count=15) in parallel for instant <1s first render!
         profileFallbackQueues.remove(keyLower)
         pendingProfileRefs.remove(keyLower)
-        val compactTag = clean.lowercase().replace(Regex("[^\\p{L}0-9_]"), "")
+        profileExpectedVideoCounts.remove(keyLower)
+        profileLoadedVideoIds.remove(keyLower)
+        val compactTag = clean.lowercase().replace(Regex("[^\p{L}0-9_]"), "")
         val profileUrl = ScraperConfig.TIKTOK_PROFILE_URL_TEMPLATE.format(urlEncode(clean))
         val preknownSecUid = secUidByUsername[keyLower]
             ?.takeIf { it.isNotBlank() }
@@ -1747,7 +1844,7 @@ class ScraperVideoRepository(
         val immediateCreatorDeferred = if (preknownSecUid.isNotBlank()) {
             async {
                 runCatching {
-                    fetchTikTokCreatorItemList(
+                    fetchTikTokCreatorItemListOrNull(
                         secUid = preknownSecUid,
                         username = clean,
                         cursor = "0",
@@ -1761,55 +1858,37 @@ class ScraperVideoRepository(
         val htmlProfileDeferred = async {
             runCatching { fetchAndParseHtmlProfile(profileUrl, clean, forceNetwork = forceNetwork) }.getOrNull()
         }
-        val embedProfileDeferred = async {
-            runCatching { fetchEmbedProfilePage(clean, forceNetwork = forceNetwork) }.getOrNull()
-        }
-        val mirrorPostsDeferred = async {
-            fetchUserPostsMirror(clean, null, secUid = preknownSecUid)
-        }
-
-        val htmlProfile = htmlProfileDeferred.await()
-        val embedProfile = embedProfileDeferred.await()
-        var postsPage = mirrorPostsDeferred.await()
-        val mirrorUserInfo = if (htmlProfile?.author?.secUid.isNullOrBlank() &&
-            (htmlProfile?.author?.videoCount ?: 0L) <= 0L &&
-            !isEndpointBlocked("tikwm_user_info")
-        ) {
-            runCatching { fetchUserInfoMirror(clean, secUid = preknownSecUid) }.getOrNull()
+        val mirrorUserInfoDeferred = if (preknownSecUid.isBlank() && !isEndpointBlocked("tikwm_user_info")) {
+            async {
+                runCatching { fetchUserInfoMirror(clean) }.getOrNull()
+            }
         } else null
 
+        val htmlProfile = htmlProfileDeferred.await()
         var resolvedSecUid = preknownSecUid
             .ifBlank { htmlProfile?.author?.secUid.orEmpty() }
-            .ifBlank { mirrorUserInfo?.secUid.orEmpty() }
-            .ifBlank { embedProfile?.secUid.orEmpty() }
             .ifBlank { secUidByUsername[keyLower].orEmpty() }
 
-        val resolvedUserId = (htmlProfile?.author?.id?.takeIf { !it.equals(clean, ignoreCase = true) } ?: "")
-            .ifBlank { mirrorUserInfo?.id?.takeIf { !it.equals(clean, ignoreCase = true) }.orEmpty() }
-            .ifBlank { embedProfile?.author?.id?.takeIf { !it.equals(clean, ignoreCase = true) }.orEmpty() }
-            .ifBlank { hintAuthor?.id?.takeIf { !it.equals(clean, ignoreCase = true) }.orEmpty() }
-            .ifBlank { userIdByUsername[keyLower].orEmpty() }
-
-        if (resolvedSecUid.isNotBlank()) {
-            secUidByUsername[keyLower] = resolvedSecUid
+        val needMirrorInfo = mirrorUserInfoDeferred != null && (
+            resolvedSecUid.isBlank() ||
+                (htmlProfile == null) ||
+                (htmlProfile.author.videoCount <= 0L && htmlProfile.author.followersCount <= 0L)
+            )
+        val mirrorUserInfo = if (needMirrorInfo) {
+            mirrorUserInfoDeferred?.await()
+        } else {
+            mirrorUserInfoDeferred?.cancel()
+            null
         }
-        if (resolvedUserId.isNotBlank()) {
-            userIdByUsername[keyLower] = resolvedUserId
-        }
-
-        if (postsPage.videos.isEmpty() && resolvedSecUid.isNotBlank() && resolvedSecUid != preknownSecUid) {
-            postsPage = fetchUserPostsMirror(clean, null, secUid = resolvedSecUid)
+        if (resolvedSecUid.isBlank() && !mirrorUserInfo?.secUid.isNullOrBlank()) {
+            resolvedSecUid = mirrorUserInfo!!.secUid
         }
 
-        // Fetch /api/creator/item_list/ only if not already started or if mirror+html returned sparse initial items
+        // Start /api/creator/item_list/ (count=15) immediately once secUid is known
         var creatorPage = immediateCreatorDeferred?.await()
-        if ((creatorPage == null || creatorPage.videos.isEmpty()) &&
-            resolvedSecUid.isNotBlank() &&
-            postsPage.videos.size < 10 &&
-            htmlProfile?.videos.orEmpty().size < 10
-        ) {
+        if (creatorPage == null && resolvedSecUid.isNotBlank()) {
             creatorPage = runCatching {
-                fetchTikTokCreatorItemList(
+                fetchTikTokCreatorItemListOrNull(
                     secUid = resolvedSecUid,
                     username = clean,
                     cursor = "0",
@@ -1821,7 +1900,6 @@ class ScraperVideoRepository(
 
         val fastCanonicalHandle = htmlProfile?.author?.username?.takeIf { it.isNotBlank() }
             ?: mirrorUserInfo?.username?.takeIf { it.isNotBlank() }
-            ?: embedProfile?.author?.username?.takeIf { it.isNotBlank() }
             ?: hintAuthor?.username?.takeIf { it.isNotBlank() }
             ?: ""
         val fastAllowed = listOf(clean, fastCanonicalHandle)
@@ -1841,36 +1919,40 @@ class ScraperVideoRepository(
                 (resolvedSecUid.isNotBlank() && v.author.secUid == resolvedSecUid) ||
                 v.author.username == "creator"
         }
-        val initialMirrorVideos = postsPage.videos.filter { v ->
-            fastAllowed.any { it.equals(v.author.username, ignoreCase = true) } ||
-                (resolvedSecUid.isNotBlank() && v.author.secUid == resolvedSecUid) ||
-                v.author.username == "creator"
-        }
 
-        val expectedFastVideoCount = maxOf(
+        val phase1VideoAuthor = creatorVideos.firstOrNull { it.author.username != "creator" }?.author
+        val expectedPhase1VideoCount = maxOf(
             htmlProfile?.author?.videoCount ?: 0L,
             mirrorUserInfo?.videoCount ?: 0L,
             hintAuthor?.videoCount ?: 0L,
-            embedProfile?.author?.videoCount ?: 0L
+            phase1VideoAuthor?.videoCount ?: 0L
         )
-        val preliminaryUniqueCount = (creatorVideos + initialMirrorVideos + htmlOwnVideos).distinctBy { it.id }.size
-        val hasActivePaginationSoFar = (creatorPage?.hasMore == true && creatorVideos.isNotEmpty()) ||
-            (postsPage.hasMore && initialMirrorVideos.isNotEmpty())
+        val phase1ConfirmedEmpty = creatorPage != null &&
+            creatorVideos.isEmpty() &&
+            !creatorPage.hasMore &&
+            expectedPhase1VideoCount == 0L &&
+            resolvedSecUid.isNotBlank()
+        val phase1ReadyFast = (creatorVideos.isNotEmpty() && (
+            creatorPage?.hasMore == true ||
+                expectedPhase1VideoCount <= 0L ||
+                creatorVideos.size >= expectedPhase1VideoCount
+            )) || phase1ConfirmedEmpty
 
-        // Run Googlebot SSR + signed WebView /api/post/item_list/ if initial sources returned 0 videos, unknown total count, or came up short without more pages
-        val needWebFallback = preliminaryUniqueCount == 0 ||
-            (!hasActivePaginationSoFar && (
-                expectedFastVideoCount <= 0L ||
-                    preliminaryUniqueCount < expectedFastVideoCount ||
-                    preliminaryUniqueCount < 20
-                ))
-
+        var embedProfile: EmbedProfileData? = null
+        var postsPage = FeedPage(emptyList(), null, false)
         var gbData: GooglebotProfileData? = null
         var matchedSearchAuthor: Author? = null
         var tagOwnRefs: List<Pair<String, String>> = emptyList()
         var webResp: WebSessionPageResponse? = null
 
-        if (needWebFallback) {
+        // Phase 2: Only run secondary HTTP/Embed/Mirror/Googlebot/WebView fallbacks if Phase 1 did not succeed cleanly!
+        if (!phase1ReadyFast) {
+            val embedProfileDeferred = async {
+                runCatching { fetchEmbedProfilePage(clean, forceNetwork = forceNetwork) }.getOrNull()
+            }
+            val mirrorPostsDeferred = async {
+                fetchUserPostsMirror(clean, null, secUid = resolvedSecUid)
+            }
             val gbMobileProfileDeferred = async {
                 runCatching { fetchGooglebotProfilePage(profileUrl, clean, forceNetwork) }.getOrNull()
             }
@@ -1878,7 +1960,7 @@ class ScraperVideoRepository(
                 if (resolvedSecUid.isBlank()) fetchUserSearchApi(clean, count = 10) else emptyList()
             }
             val tagOwnRefsDeferred = async {
-                if (preliminaryUniqueCount == 0 && compactTag.isNotBlank()) {
+                if (creatorVideos.isEmpty() && htmlOwnVideos.isEmpty() && compactTag.isNotBlank()) {
                     fetchTagRefsFromHtml(
                         ScraperConfig.TIKTOK_TAG_URL_TEMPLATE.format(urlEncode(compactTag)),
                         forceNetwork = forceNetwork
@@ -1886,6 +1968,8 @@ class ScraperVideoRepository(
                 } else emptyList()
             }
 
+            embedProfile = embedProfileDeferred.await()
+            postsPage = mirrorPostsDeferred.await()
             gbData = gbMobileProfileDeferred.await()
             val searchedUsers = userSearchDeferred.await()
             matchedSearchAuthor = searchedUsers.firstOrNull {
@@ -1893,11 +1977,14 @@ class ScraperVideoRepository(
             }
             tagOwnRefs = tagOwnRefsDeferred.await()
 
-            if (resolvedSecUid.isBlank() && !matchedSearchAuthor?.secUid.isNullOrBlank()) {
-                resolvedSecUid = matchedSearchAuthor!!.secUid
+            val newlyDiscoveredSecUid = resolvedSecUid
+                .ifBlank { embedProfile?.secUid.orEmpty() }
+                .ifBlank { matchedSearchAuthor?.secUid.orEmpty() }
+            if (newlyDiscoveredSecUid.isNotBlank() && newlyDiscoveredSecUid != resolvedSecUid) {
+                resolvedSecUid = newlyDiscoveredSecUid
                 secUidByUsername[keyLower] = resolvedSecUid
                 creatorPage = runCatching {
-                    fetchTikTokCreatorItemList(
+                    fetchTikTokCreatorItemListOrNull(
                         secUid = resolvedSecUid,
                         username = clean,
                         cursor = "0",
@@ -1917,17 +2004,23 @@ class ScraperVideoRepository(
             }
 
             val updatedCount = (creatorVideos + postsPage.videos + htmlOwnVideos).distinctBy { it.id }.size
-            val updatedExpected = maxOf(expectedFastVideoCount, gbData?.author?.videoCount ?: 0L)
-            val stillShort = updatedCount == 0 ||
-                (updatedExpected > 0L && updatedCount < updatedExpected && !postsPage.hasMore && creatorPage?.hasMore != true) ||
-                (updatedCount < 10 && !postsPage.hasMore && creatorPage?.hasMore != true)
+            val updatedExpected = maxOf(
+                expectedPhase1VideoCount,
+                embedProfile?.author?.videoCount ?: 0L,
+                gbData?.author?.videoCount ?: 0L
+            )
+            val hasActivePhase2Pagination = (creatorPage?.hasMore == true && creatorVideos.isNotEmpty()) ||
+                (postsPage.hasMore && postsPage.videos.isNotEmpty())
+            val stillShort = (updatedCount == 0 && !(creatorPage != null && updatedExpected == 0L && resolvedSecUid.isNotBlank())) ||
+                (!hasActivePhase2Pagination && updatedExpected > 0L && updatedCount < updatedExpected) ||
+                (!hasActivePhase2Pagination && updatedCount < 10 && updatedExpected <= 0L)
 
             if (stillShort) {
                 webResp = runCatching {
                     webSessionClient.fetchUserPostsPage(
                         username = clean,
                         secUidHint = resolvedSecUid,
-                        userIdHint = resolvedUserId,
+                        userIdHint = userIdByUsername[keyLower].orEmpty(),
                         cursor = "0",
                         count = ScraperConfig.PROFILE_WEB_PAGE_SIZE,
                         forceReload = forceNetwork,
@@ -1938,7 +2031,21 @@ class ScraperVideoRepository(
             }
         }
 
+        val resolvedUserId = (htmlProfile?.author?.id?.takeIf { !it.equals(clean, ignoreCase = true) } ?: "")
+            .ifBlank { mirrorUserInfo?.id?.takeIf { !it.equals(clean, ignoreCase = true) }.orEmpty() }
+            .ifBlank { embedProfile?.author?.id?.takeIf { !it.equals(clean, ignoreCase = true) }.orEmpty() }
+            .ifBlank { hintAuthor?.id?.takeIf { !it.equals(clean, ignoreCase = true) }.orEmpty() }
+            .ifBlank { userIdByUsername[keyLower].orEmpty() }
+
+        if (resolvedSecUid.isNotBlank()) {
+            secUidByUsername[keyLower] = resolvedSecUid
+        }
+        if (resolvedUserId.isNotBlank()) {
+            userIdByUsername[keyLower] = resolvedUserId
+        }
+
         val canonicalHandle = fastCanonicalHandle
+            .ifBlank { embedProfile?.author?.username.orEmpty() }
             .ifBlank { gbData?.canonicalUsername.orEmpty() }
 
         val allowedUsernames = listOf(clean, canonicalHandle)
@@ -1974,8 +2081,9 @@ class ScraperVideoRepository(
         }
 
         val effectiveSecUid = resolvedSecUid.ifBlank { webResp?.secUid.orEmpty() }
-        val rawWebVideos = webRoot?.optJSONArray("itemList")?.let { arr ->
-            parseTikTokJsonArray(arr)
+        val rawWebArr = webRoot?.optJSONArray("itemList")
+        val rawWebVideos = rawWebArr?.let { arr ->
+            parseTikTokJsonArray(arr, allowCoverOnly = true)
         }.orEmpty()
         val webOwnVideos = rawWebVideos.filter { v ->
             allowedUsernames.any { it.equals(v.author.username, ignoreCase = true) } ||
@@ -1985,7 +2093,8 @@ class ScraperVideoRepository(
         val webHasMore = webRoot?.optBoolean("hasMore", false) == true
         val webHasMorePrevious = webRoot?.optBoolean("hasMorePrevious", false) == true
         val webNextCursor = webRoot?.optCleanString("cursor").orEmpty()
-        val webMinCreateMs = webOwnVideos.mapNotNull { it.createdAt.takeIf { ts -> ts > 0L } }.minOrNull()
+        val webMinCreateMs = (rawWebArr?.let { extractMinNonPinnedCreateSec(it, 0L) }
+            ?: webOwnVideos.mapNotNull { it.createdAt.takeIf { ts -> ts > 0L } }.minOrNull())
             ?.let { (it * 1000L).toString() }.orEmpty()
 
         val combinedOwnRefs = LinkedHashMap<String, Pair<String, String>>()
@@ -2008,14 +2117,14 @@ class ScraperVideoRepository(
         val allOwnRefs = combinedOwnRefs.values.toList()
 
         val firstVideoAuthor = (
-            webOwnVideos.firstOrNull { it.author.username != "creator" }
+            creatorVideos.firstOrNull { it.author.username != "creator" }
+                ?: webOwnVideos.firstOrNull { it.author.username != "creator" }
                 ?: mirrorOwnVideos.firstOrNull { it.author.username != "creator" }
-                ?: creatorVideos.firstOrNull { it.author.username != "creator" }
                 ?: htmlOwnVideos.firstOrNull()
             )?.author
 
-        val baseAuthor = mirrorUserInfo
-            ?: htmlProfile?.author
+        val baseAuthor = htmlProfile?.author
+            ?: mirrorUserInfo
             ?: webAuthor
             ?: embedProfile?.author
             ?: hintAuthor
@@ -2032,11 +2141,15 @@ class ScraperVideoRepository(
             gbData?.author?.videoCount ?: 0L
         )
 
-        // Hydrate /embed/ or SSR/DOM refs whenever primary feeds returned empty OR fewer posts than author.videoCount
-        val directIds = (webOwnVideos + mirrorOwnVideos + creatorVideos + htmlOwnVideos).map { it.id }.toSet()
+        val hasAnyActivePagination = (creatorPage?.hasMore == true && creatorVideos.isNotEmpty()) ||
+            (webHasMore && webNextCursor.isNotBlank() && webNextCursor != "0") ||
+            (postsPage.hasMore && mirrorOwnVideos.isNotEmpty())
+
+        // Hydrate /embed/ or SSR/DOM refs only when primary feeds returned empty or came up short without pagination
+        val directIds = (creatorVideos + webOwnVideos + mirrorOwnVideos + htmlOwnVideos).map { it.id }.toSet()
         val missingOwnRefs = allOwnRefs.filterNot { directIds.contains(it.second) }
         val shouldHydrateRefs = missingOwnRefs.isNotEmpty() &&
-            (directIds.isEmpty() || (directIds.size < 12 && !hasActivePaginationSoFar))
+            (directIds.isEmpty() || (directIds.size < 12 && !hasAnyActivePagination))
         val hydratedOwnVideos = if (shouldHydrateRefs) {
             val initialBatchRefs = missingOwnRefs.take(ScraperConfig.PROFILE_INITIAL_BATCH_SIZE)
             if (missingOwnRefs.size > ScraperConfig.PROFILE_INITIAL_BATCH_SIZE) {
@@ -2056,26 +2169,26 @@ class ScraperVideoRepository(
         val resolvedAuthor = Author(
             id = resolvedFirstVideoAuthor?.id?.ifBlank { baseAuthor.id } ?: baseAuthor.id,
             username = resolvedFirstVideoAuthor?.username?.ifBlank { baseAuthor.username } ?: baseAuthor.username,
-            displayName = (mirrorUserInfo?.displayName?.takeIf { it.isNotBlank() && !it.equals(clean, ignoreCase = true) }
-                ?: htmlProfile?.author?.displayName?.takeIf { it.isNotBlank() }
+            displayName = (htmlProfile?.author?.displayName?.takeIf { it.isNotBlank() }
+                ?: mirrorUserInfo?.displayName?.takeIf { it.isNotBlank() && !it.equals(clean, ignoreCase = true) }
                 ?: resolvedFirstVideoAuthor?.displayName?.ifBlank { baseAuthor.displayName }
                 ?: baseAuthor.displayName),
-            avatarUrl = mirrorUserInfo?.avatarUrl?.takeIf { it.isNotBlank() }
-                ?: htmlProfile?.author?.avatarUrl?.takeIf { it.isNotBlank() }
+            avatarUrl = htmlProfile?.author?.avatarUrl?.takeIf { it.isNotBlank() }
+                ?: mirrorUserInfo?.avatarUrl?.takeIf { it.isNotBlank() }
                 ?: webAuthor?.avatarUrl?.takeIf { it.isNotBlank() }
                 ?: embedProfile?.author?.avatarUrl?.takeIf { it.isNotBlank() }
                 ?: resolvedFirstVideoAuthor?.avatarUrl?.takeIf { it.isNotBlank() }
                 ?: baseAuthor.avatarUrl.takeIf { it.isNotBlank() }
                 ?: matchedSearchAuthor?.avatarUrl.orEmpty(),
-            bio = mirrorUserInfo?.bio?.takeIf { it.isNotBlank() }
-                ?: htmlProfile?.author?.bio?.takeIf { it.isNotBlank() }
+            bio = htmlProfile?.author?.bio?.takeIf { it.isNotBlank() }
+                ?: mirrorUserInfo?.bio?.takeIf { it.isNotBlank() }
                 ?: webAuthor?.bio?.takeIf { it.isNotBlank() }
                 ?: embedProfile?.author?.bio?.takeIf { it.isNotBlank() }
                 ?: resolvedFirstVideoAuthor?.bio?.takeIf { it.isNotBlank() }
                 ?: baseAuthor.bio.takeIf { it.isNotBlank() }
                 ?: gbData?.author?.bio.orEmpty(),
-            verified = (mirrorUserInfo?.verified == true) ||
-                (htmlProfile?.author?.verified == true) ||
+            verified = (htmlProfile?.author?.verified == true) ||
+                (mirrorUserInfo?.verified == true) ||
                 (webAuthor?.verified == true) ||
                 (embedProfile?.author?.verified == true) ||
                 (resolvedFirstVideoAuthor?.verified == true) ||
@@ -2135,20 +2248,20 @@ class ScraperVideoRepository(
                 !isTikTokUrlExpired(v.videoUrl)
         }
 
-        // Preserve creator timeline order cleanly, preferring fresh web/mirror items first
+        // Preserve creator timeline order cleanly, preferring direct creator/web/mirror items first
         val combined = LinkedHashMap<String, VideoItem>()
+        creatorVideos.forEach { combined.putIfAbsent(it.id, it) }
         webOwnVideos.forEach { combined.putIfAbsent(it.id, it) }
         mirrorOwnVideos.forEach { combined.putIfAbsent(it.id, it) }
-        creatorVideos.forEach { combined.putIfAbsent(it.id, it) }
         hydratedOwnVideos.forEach { combined.putIfAbsent(it.id, it) }
         htmlOwnVideos.forEach { combined.putIfAbsent(it.id, it) }
-        if (combined.isEmpty()) {
+        if (combined.isEmpty() && !phase1ConfirmedEmpty) {
             (persistedHistory + inMemoryAuthorVideos)
                 .sortedWith(compareByDescending<VideoItem> { it.createdAt }.thenByDescending { it.stats.viewsCount })
                 .forEach { combined.putIfAbsent(it.id, it) }
         }
 
-        if (combined.isEmpty()) {
+        if (combined.isEmpty() && !phase1ConfirmedEmpty) {
             val searchFallback = runCatching { fetchSearchFeedApi(clean, null)?.videos.orEmpty() }.getOrDefault(emptyList())
             searchFallback.filter { v ->
                 allowedUsernames.any { it.equals(v.author.username, ignoreCase = true) } ||
@@ -2183,42 +2296,55 @@ class ScraperVideoRepository(
             } else item
         }
 
-        if (finalVideos.isNotEmpty()) {
-            prefs.recordAuthorVideos(resolvedAuthor.username, finalVideos)
+        recordProfileLoadedVideos(keyLower, finalVideos, resolvedAuthor.videoCount)
+
+        // Build clean, non-duplicate multi-source pagination queue.
+        // Primary creator: pagination runs first; fallback stages only execute if primary stops short of videoCount.
+        val stageQueue = ArrayDeque<String>()
+        fun enqueueUnique(stage: String) {
+            if (stage.isNotBlank() && !stageQueue.contains(stage)) {
+                stageQueue.add(stage)
+            }
         }
 
-        // Build chained multi-source pagination queue so partial primary sources continue into secondary ones automatically
-        val stageQueue = ArrayDeque<String>()
-        val hasCompleteCount = resolvedAuthor.videoCount > 0L && finalVideos.size >= resolvedAuthor.videoCount
+        val hasCompleteCount = hasReachedExpectedProfileVideos(keyLower) || phase1ConfirmedEmpty
+        val primaryCreatorNextCursor = if (creatorVideos.isNotEmpty() && creatorPage?.hasMore == true) {
+            creatorPage.nextCursor?.takeIf { it.isNotBlank() }
+        } else null
+        val hasPrimaryCreatorNext = primaryCreatorNextCursor != null
         val oldestCreateMs = finalVideos.mapNotNull { it.createdAt.takeIf { ts -> ts > 0L } }
             .minOrNull()?.let { (it * 1000L).toString() }.orEmpty()
+
+        if (primaryCreatorNextCursor != null) {
+            enqueueUnique("creator:$primaryCreatorNextCursor")
+        }
         if (webHasMore && webNextCursor.isNotBlank() && webNextCursor != "0" && (webOwnVideos.isNotEmpty() || webRoot != null)) {
-            stageQueue.add("wv:$webNextCursor")
+            enqueueUnique("wv:$webNextCursor")
         }
         if (mirrorOwnVideos.isNotEmpty() && postsPage.hasMore && !postsPage.nextCursor.isNullOrBlank()) {
-            stageQueue.add("mirror:${postsPage.nextCursor}")
+            enqueueUnique("mirror:${postsPage.nextCursor}")
         }
-        if (creatorVideos.isNotEmpty() && creatorPage?.hasMore == true && !creatorPage.nextCursor.isNullOrBlank()) {
-            stageQueue.add("creator:${creatorPage.nextCursor}")
-        } else if (webOwnVideos.isNotEmpty() && webHasMorePrevious && webMinCreateMs.isNotBlank()) {
-            stageQueue.add("creator:$webMinCreateMs")
+        if (!hasPrimaryCreatorNext && webOwnVideos.isNotEmpty() && webHasMorePrevious && webMinCreateMs.isNotBlank()) {
+            enqueueUnique("creator:$webMinCreateMs")
         }
-        if (webResp == null && (!hasCompleteCount || finalVideos.isEmpty())) {
-            stageQueue.add("wv:0")
-        }
-        if (mirrorOwnVideos.isEmpty() && !isEndpointBlocked("tikwm_user_posts") && (!hasCompleteCount || finalVideos.isEmpty())) {
-            stageQueue.add("mirror:0")
-        }
-        if (resolvedAuthor.secUid.isNotBlank() && (!hasCompleteCount || finalVideos.isEmpty())) {
-            if (oldestCreateMs.isNotBlank()) {
-                stageQueue.add("creator:$oldestCreateMs")
+        if (!hasCompleteCount) {
+            if (webResp == null) {
+                enqueueUnique("wv:0")
             }
-            if (creatorVideos.isEmpty()) {
-                stageQueue.add("creator:0")
+            if (mirrorOwnVideos.isEmpty() && !isEndpointBlocked("tikwm_user_posts")) {
+                enqueueUnique("mirror:0")
             }
-        }
-        if (shouldHydrateRefs && pendingProfileRefs.containsKey(keyLower)) {
-            stageQueue.add("refs_${ScraperConfig.PROFILE_INITIAL_BATCH_SIZE}")
+            if (!hasPrimaryCreatorNext && resolvedAuthor.secUid.isNotBlank()) {
+                if (oldestCreateMs.isNotBlank() && finalVideos.isNotEmpty()) {
+                    enqueueUnique("creator:$oldestCreateMs")
+                }
+                if (creatorVideos.isEmpty()) {
+                    enqueueUnique("creator:0")
+                }
+            }
+            if (shouldHydrateRefs && pendingProfileRefs.containsKey(keyLower)) {
+                enqueueUnique("refs_${ScraperConfig.PROFILE_INITIAL_BATCH_SIZE}")
+            }
         }
 
         val nextCursorValue = if (stageQueue.isNotEmpty()) stageQueue.removeFirst() else null
@@ -2298,6 +2424,8 @@ class ScraperVideoRepository(
         blockedEndpointsUntil.clear()
         pendingProfileRefs.clear()
         profileFallbackQueues.clear()
+        profileExpectedVideoCounts.clear()
+        profileLoadedVideoIds.clear()
         categoryRefPools.clear()
         secUidByUsername.clear()
         userIdByUsername.clear()
@@ -2852,14 +2980,119 @@ class ScraperVideoRepository(
         return FeedPage(emptyList(), null, false)
     }
 
+    private data class CreatorBatchResult(
+        val videos: List<VideoItem>,
+        val nextCursor: String?,
+        val hasMore: Boolean,
+        val apiSucceeded: Boolean
+    )
+
+    private fun extractMinNonPinnedCreateSec(itemList: JSONArray, cursorMs: Long): Long? {
+        var minNonPinnedBeforeCursor: Long? = null
+        var minNonPinnedAny: Long? = null
+        var minAllBeforeCursor: Long? = null
+        var minAllAny: Long? = null
+        for (i in 0 until itemList.length()) {
+            val obj = itemList.optJSONObject(i) ?: continue
+            val ts = obj.optLong("createTime", 0L).takeIf { it > 0L }
+                ?: obj.optLong("create_time", 0L).takeIf { it > 0L }
+                ?: continue
+            val isPinned = obj.optBoolean("isPinnedItem", false) ||
+                obj.optInt("is_top", 0) == 1 ||
+                obj.optBoolean("isTop", false)
+            if (minAllAny == null || ts < minAllAny) minAllAny = ts
+            if (cursorMs == 0L || ts * 1000L <= cursorMs) {
+                if (minAllBeforeCursor == null || ts < minAllBeforeCursor) minAllBeforeCursor = ts
+            }
+            if (!isPinned) {
+                if (minNonPinnedAny == null || ts < minNonPinnedAny) minNonPinnedAny = ts
+                if (cursorMs == 0L || ts * 1000L <= cursorMs) {
+                    if (minNonPinnedBeforeCursor == null || ts < minNonPinnedBeforeCursor) {
+                        minNonPinnedBeforeCursor = ts
+                    }
+                }
+            }
+        }
+        return minNonPinnedBeforeCursor ?: minNonPinnedAny ?: minAllBeforeCursor ?: minAllAny
+    }
+
+    private fun fetchTikTokCreatorItemListBatch(
+        secUid: String,
+        username: String,
+        startCursor: String,
+        maxPages: Int = ScraperConfig.PROFILE_CREATOR_BATCH_PAGES,
+        forceNetwork: Boolean = false
+    ): CreatorBatchResult {
+        if (secUid.isBlank()) {
+            return CreatorBatchResult(emptyList(), null, hasMore = false, apiSucceeded = false)
+        }
+        val combined = LinkedHashMap<String, VideoItem>()
+        var currentCursor = startCursor
+        var nextCursor: String? = null
+        var hasMore = false
+        var anySucceeded = false
+        val safePages = maxPages.coerceIn(1, 5)
+
+        for (step in 0 until safePages) {
+            val page = fetchTikTokCreatorItemListOrNull(
+                secUid = secUid,
+                username = username,
+                cursor = currentCursor,
+                count = ScraperConfig.PROFILE_CREATOR_PAGE_SIZE,
+                forceNetwork = forceNetwork && step == 0
+            )
+            if (page == null) {
+                // Transient error on a subsequent page of a multi-page batch: preserve progress and retry cursor on next step
+                if (step > 0 && combined.isNotEmpty()) {
+                    hasMore = true
+                    nextCursor = currentCursor
+                }
+                break
+            }
+            anySucceeded = true
+            page.videos.forEach { combined.putIfAbsent(it.id, it) }
+            val pageNextCursor = page.nextCursor?.takeIf { it.isNotBlank() && it != currentCursor }
+            if (!page.hasMore || pageNextCursor == null) {
+                hasMore = false
+                nextCursor = null
+                break
+            }
+            hasMore = true
+            nextCursor = pageNextCursor
+            currentCursor = pageNextCursor
+        }
+
+        return CreatorBatchResult(
+            videos = combined.values.toList(),
+            nextCursor = nextCursor,
+            hasMore = hasMore && !nextCursor.isNullOrBlank(),
+            apiSucceeded = anySucceeded
+        )
+    }
+
     private fun fetchTikTokCreatorItemList(
         secUid: String,
         username: String,
         cursor: String = "0",
         count: Int = ScraperConfig.PROFILE_CREATOR_PAGE_SIZE,
         forceNetwork: Boolean = false
-    ): FeedPage {
-        if (secUid.isBlank()) return FeedPage(emptyList(), null, false)
+    ): FeedPage = fetchTikTokCreatorItemListOrNull(
+        secUid = secUid,
+        username = username,
+        cursor = cursor,
+        count = count,
+        forceNetwork = forceNetwork
+    ) ?: FeedPage(emptyList(), null, false)
+
+    private fun fetchTikTokCreatorItemListOrNull(
+        secUid: String,
+        username: String,
+        cursor: String = "0",
+        count: Int = ScraperConfig.PROFILE_CREATOR_PAGE_SIZE,
+        forceNetwork: Boolean = false
+    ): FeedPage? {
+        if (secUid.isBlank()) return null
+        // TikTok /api/creator/item_list/ returns HTTP 400 (statusCode=10201) if count > 15
         val safeCount = count.coerceIn(1, ScraperConfig.PROFILE_CREATOR_PAGE_SIZE)
         val url = ScraperConfig.TIKTOK_CREATOR_ITEM_LIST.toHttpUrlOrNull()?.newBuilder()
             ?.addQueryParameter("aid", "1988")
@@ -2869,7 +3102,7 @@ class ScraperVideoRepository(
             ?.addQueryParameter("type", "1")
             ?.build()
             ?.toString()
-            ?: return FeedPage(emptyList(), null, false)
+            ?: return null
 
         val referer = ScraperConfig.TIKTOK_PROFILE_URL_TEMPLATE.format(urlEncode(username))
 
@@ -2884,20 +3117,21 @@ class ScraperVideoRepository(
                 )
                 if (body.isBlank() || isCloudflareChallenge(body)) return@runCatching null
                 val root = JSONObject(body)
-                val itemList = root.optJSONArray("itemList") ?: return@runCatching null
-                val videos = parseTikTokJsonArray(itemList)
-                if (videos.isEmpty()) {
-                    val hasPrevEmpty = root.optBoolean("hasMorePrevious", false)
-                    return@runCatching FeedPage(emptyList(), null, hasPrevEmpty)
-                }
+                val statusCode = root.optInt("statusCode", 0)
+                val itemList = root.optJSONArray("itemList")
                 val hasMorePrev = root.optBoolean("hasMorePrevious", false)
                 val hasMoreFlag = root.optBoolean("hasMore", false)
                 val apiCursor = root.optCleanString("cursor")
+                if (itemList == null) {
+                    return@runCatching if (statusCode == 0 && !hasMorePrev && !hasMoreFlag) {
+                        FeedPage(emptyList(), null, false)
+                    } else null
+                }
+                if (statusCode != 0 && itemList.length() == 0) return@runCatching null
+
+                val videos = parseTikTokJsonArray(itemList, allowCoverOnly = true)
                 val cursorMs = cursor.toLongOrNull() ?: 0L
-                val minCreateSec = videos.mapNotNull {
-                    it.createdAt.takeIf { ts -> ts > 0L && (cursorMs == 0L || ts * 1000L <= cursorMs) }
-                }.minOrNull()
-                    ?: videos.mapNotNull { it.createdAt.takeIf { ts -> ts > 0L } }.minOrNull()
+                val minCreateSec = extractMinNonPinnedCreateSec(itemList, cursorMs)
                 val nextMs = minCreateSec?.let { ts ->
                     val raw = ts * 1000L
                     if (cursorMs > 0L && raw >= cursorMs) {
@@ -2920,15 +3154,23 @@ class ScraperVideoRepository(
         }
 
         tryRequest(ScraperConfig.HEADER_MOBILE_USER_AGENT_VALUE, forceNetwork)?.let { page ->
-            if (page.videos.isNotEmpty()) return page
+            if (page.videos.isNotEmpty() || !page.hasMore) return page
         }
 
         ensureTikTokSessionCookies(force = true)
         tryRequest(ScraperConfig.HEADER_USER_AGENT_VALUE, true)?.let { page ->
-            if (page.videos.isNotEmpty()) return page
+            if (page.videos.isNotEmpty() || !page.hasMore) return page
         }
 
-        return FeedPage(emptyList(), null, false)
+        // Brief retry on paginated pages so a momentary blip never truncates a long creator list
+        if (cursor != "0") {
+            runCatching { Thread.sleep(250L) }
+            tryRequest(ScraperConfig.HEADER_MOBILE_USER_AGENT_VALUE, true)?.let { page ->
+                return page
+            }
+        }
+
+        return null
     }
 
     private fun fetchTikTokPostItemList(secUid: String, cursor: String): List<VideoItem> {
@@ -3441,11 +3683,11 @@ class ScraperVideoRepository(
         }.getOrDefault(emptyList())
     }
 
-    private fun parseTikTokJsonArray(array: JSONArray): List<VideoItem> {
+    private fun parseTikTokJsonArray(array: JSONArray, allowCoverOnly: Boolean = false): List<VideoItem> {
         val list = ArrayList<VideoItem>(array.length())
         for (i in 0 until array.length()) {
             val obj = array.optJSONObject(i) ?: continue
-            parseSingleTikTokItem(obj, fallbackId = "tt_$i")?.let { list.add(it) }
+            parseSingleTikTokItem(obj, fallbackId = "tt_$i", allowCoverOnly = allowCoverOnly)?.let { list.add(it) }
         }
         return list
     }
@@ -3483,7 +3725,7 @@ class ScraperVideoRepository(
         return urls.distinct()
     }
 
-    private fun parseSingleTikTokItem(obj: JSONObject, fallbackId: String): VideoItem? {
+    private fun parseSingleTikTokItem(obj: JSONObject, fallbackId: String, allowCoverOnly: Boolean = false): VideoItem? {
         val id = obj.optCleanString("id")
             .ifBlank { obj.optCleanString("aweme_id") }
             .ifBlank { fallbackId }
@@ -3534,7 +3776,7 @@ class ScraperVideoRepository(
         val allVideoCandidates = (h264Urls + playAddrs + downloadAddrs + otherBitrateUrls).distinct()
         val primaryUrl = h264Urls.firstOrNull()
             ?: playAddr.ifBlank { downloadAddr }.ifBlank { otherBitrateUrls.firstOrNull().orEmpty() }
-        if (primaryUrl.isBlank() && imageUrls.isEmpty()) return null
+        if (!allowCoverOnly && primaryUrl.isBlank() && imageUrls.isEmpty()) return null
 
         val authorObj = obj.optJSONObject("author")
         val authorStatsObj = obj.optJSONObject("authorStats") ?: obj.optJSONObject("author_stats")
@@ -3566,11 +3808,7 @@ class ScraperVideoRepository(
 
         val coverCandidatesRaw = buildList {
             if (videoObj != null) {
-                addAll(extractAllMediaUrls(videoObj, "originCover"))
-                addAll(extractAllMediaUrls(videoObj, "origin_cover"))
                 addAll(extractAllMediaUrls(videoObj, "cover"))
-                addAll(extractAllMediaUrls(videoObj, "dynamicCover"))
-                addAll(extractAllMediaUrls(videoObj, "dynamic_cover"))
                 val zoomCover = videoObj.optJSONObject("zoomCover")
                 if (zoomCover != null) {
                     listOf("720:720", "480:480", "960:960", "240:240").forEach { zKey ->
@@ -3578,10 +3816,15 @@ class ScraperVideoRepository(
                         if (zu.startsWith("http")) add(zu)
                     }
                 }
+                addAll(extractAllMediaUrls(videoObj, "originCover"))
+                addAll(extractAllMediaUrls(videoObj, "origin_cover"))
+                addAll(extractAllMediaUrls(videoObj, "dynamicCover"))
+                addAll(extractAllMediaUrls(videoObj, "dynamic_cover"))
             }
             if (imagePostCover.isNotBlank()) add(normalizeUrl(imagePostCover))
             addAll(imageUrls)
         }.filter { it.startsWith("http") }.distinct()
+        if (primaryUrl.isBlank() && imageUrls.isEmpty() && coverCandidatesRaw.isEmpty()) return null
         val standardCovers = coverCandidatesRaw.filterNot {
             val l = it.lowercase()
             l.contains(".heic") || l.contains(".avif") || l.contains("format=heic")
@@ -3703,8 +3946,8 @@ class ScraperVideoRepository(
             val audioTrack = if (imageUrls.isNotEmpty()) musicPlay.ifBlank { playable } else musicPlay
             val rawCaption = obj.optCleanString("title").ifBlank { obj.optCleanString("desc") }
             val apiCovers = listOf(
-                normalizeUrl(obj.optCleanString("origin_cover")),
                 normalizeUrl(obj.optCleanString("cover")),
+                normalizeUrl(obj.optCleanString("origin_cover")),
                 normalizeUrl(obj.optCleanString("ai_dynamic_cover"))
             ).filter { it.startsWith("http") }.plus(imageUrls).distinct()
             val rawCover = apiCovers.firstOrNull().orEmpty()

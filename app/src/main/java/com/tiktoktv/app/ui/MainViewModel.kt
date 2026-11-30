@@ -21,8 +21,10 @@ import com.tiktoktv.app.data.model.SearchTab
 import com.tiktoktv.app.data.model.VideoItem
 import com.tiktoktv.app.data.model.VideoQuality
 import com.tiktoktv.app.util.formatBytes
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.util.Collections
@@ -674,7 +676,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val username = state.profileAuthor?.username ?: return
         if (state.isProfileLoadingMore || !state.profileHasMore || state.profileNextCursor.isNullOrBlank()) return
         viewModelScope.launch {
-            loadMoreProfilePageInternal(username)
+            val step = loadMoreProfilePageInternal(username, keepLoadingIndicator = false)
+            if (step.hasMore && !_uiState.value.isOwnProfile && profileAutoLoadJob?.isActive != true) {
+                startProfileAutoLoader(username)
+            }
         }
     }
 
@@ -688,6 +693,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             var zeroNewStreak = 0
             var consecutiveErrors = 0
             var steps = 0
+            val pendingArchiveVideos = mutableListOf<VideoItem>()
             try {
                 while (isActive && steps < 500 && sessionToken == profileSessionToken) {
                     val state = _uiState.value
@@ -705,15 +711,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         break
                     }
 
-                    val step = loadMoreProfilePageInternal(activeUser)
+                    val step = loadMoreProfilePageInternal(activeUser, keepLoadingIndicator = true)
                     steps++
+                    if (step.addedVideos.isNotEmpty()) {
+                        pendingArchiveVideos.addAll(step.addedVideos)
+                        if (steps % 5 == 0) {
+                            val snapshot = pendingArchiveVideos.toList()
+                            pendingArchiveVideos.clear()
+                            val archiveHandle = activeUser.ifBlank { cleanTarget }
+                            viewModelScope.launch(Dispatchers.IO) {
+                                prefs.recordAuthorVideos(archiveHandle, snapshot)
+                            }
+                        }
+                    }
                     if (!step.advanced) {
                         if (!step.hasMore) break
                         consecutiveErrors++
-                        if (consecutiveErrors >= 3) {
+                        if (consecutiveErrors >= 4) {
                             break
                         }
-                        delay(450L * consecutiveErrors)
+                        delay(300L * consecutiveErrors)
                         continue
                     }
                     consecutiveErrors = 0
@@ -735,9 +752,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         zeroNewStreak = 0
                     }
-                    delay(30L)
+                    delay(10L)
                 }
             } finally {
+                if (pendingArchiveVideos.isNotEmpty()) {
+                    val snapshot = pendingArchiveVideos.toList()
+                    val archiveHandle = _uiState.value.profileAuthor?.username?.trim()?.removePrefix("@")
+                        ?.takeIf { it.isNotBlank() } ?: cleanTarget
+                    viewModelScope.launch(Dispatchers.IO) {
+                        prefs.recordAuthorVideos(archiveHandle, snapshot)
+                    }
+                }
                 if (sessionToken == profileSessionToken) {
                     _uiState.update { it.copy(isProfileLoadingMore = false) }
                 }
@@ -748,10 +773,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private data class ProfilePageStepResult(
         val advanced: Boolean,
         val newCount: Int,
-        val hasMore: Boolean
+        val hasMore: Boolean,
+        val addedVideos: List<VideoItem> = emptyList()
     )
 
-    private suspend fun loadMoreProfilePageInternal(username: String): ProfilePageStepResult {
+    private suspend fun loadMoreProfilePageInternal(
+        username: String,
+        keepLoadingIndicator: Boolean = false
+    ): ProfilePageStepResult {
         return profilePageMutex.withLock {
             val sessionToken = profileSessionToken
             val state = _uiState.value
@@ -766,7 +795,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(isProfileLoadingMore = true) }
             var result = repo.getUserProfile(username, cursor = cursor, forceRefresh = false)
             if (result.isFailure) {
-                delay(350L)
+                delay(250L)
                 result = repo.getUserProfile(username, cursor = cursor, forceRefresh = true)
             }
             if (sessionToken != profileSessionToken) {
@@ -798,8 +827,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     .filterNot { existingIds.contains(it.id) }
                     .distinctBy { it.id }
 
-                if (newOnes.isNotEmpty()) {
-                    prefs.recordAuthorVideos(res.author.username.ifBlank { cleanTarget }, newOnes)
+                if (newOnes.isNotEmpty() && !keepLoadingIndicator) {
+                    val archiveHandle = res.author.username.ifBlank { cleanTarget }
+                    viewModelScope.launch(Dispatchers.IO) {
+                        prefs.recordAuthorVideos(archiveHandle, newOnes)
+                    }
                 }
 
                 val nextCursorValid = res.hasMore && !res.nextCursor.isNullOrBlank() && res.nextCursor != cursor
@@ -807,6 +839,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val curAuthor = current.profileAuthor
                     val updatedAuthor = if (curAuthor != null) {
                         curAuthor.copy(
+                            secUid = curAuthor.secUid.ifBlank { res.author.secUid },
                             videoCount = maxOf(curAuthor.videoCount, res.author.videoCount),
                             followersCount = maxOf(curAuthor.followersCount, res.author.followersCount),
                             likesCount = maxOf(curAuthor.likesCount, res.author.likesCount),
@@ -820,7 +853,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         (current.feedVideos + newOnes).distinctBy { it.id }
                     } else current.feedVideos
                     current.copy(
-                        isProfileLoadingMore = false,
+                        isProfileLoadingMore = keepLoadingIndicator && nextCursorValid,
                         profileAuthor = updatedAuthor,
                         profileVideos = updatedProfileVideos,
                         feedVideos = updatedFeedVideos,
@@ -837,7 +870,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 stepResult = ProfilePageStepResult(
                     advanced = true,
                     newCount = newOnes.size,
-                    hasMore = nextCursorValid
+                    hasMore = nextCursorValid,
+                    addedVideos = newOnes
                 )
             }.onFailure { err ->
                 var keepMore = false
@@ -870,7 +904,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val firstProf = result.getOrNull()
             val needsForcedRetry = !forceRefresh && (
                 firstProf == null ||
-                    firstProf.videos.isEmpty()
+                    (firstProf.videos.isEmpty() && (firstProf.author.videoCount > 0L || firstProf.author.secUid.isBlank())) ||
+                    (!firstProf.hasMore &&
+                        firstProf.author.videoCount > firstProf.videos.size &&
+                        firstProf.videos.size < (firstProf.author.videoCount * 0.85).toLong())
                 )
             if (needsForcedRetry) {
                 val retryResult = repo.getUserProfile(username, forceRefresh = true)
@@ -887,10 +924,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             result.onSuccess { res ->
                 val resolvedHandle = res.author.username.trim().removePrefix("@")
-                val archivedVideos = (
+                val archivedVideos = withContext(Dispatchers.IO) {
                     prefs.getAuthorVideoHistory(cleanTarget) +
                         prefs.getAuthorVideoHistory(resolvedHandle)
-                    )
+                }
+                if (sessionToken != profileSessionToken) return@onSuccess
+
                 val freshSessionVideos = (
                     _uiState.value.feedVideos +
                         _uiState.value.searchResults
@@ -919,12 +958,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             it.author.username.equals(resolvedHandle, ignoreCase = true)
                     }).distinctBy { it.id }
                 }
-                prefs.recordAuthorVideos(resolvedHandle.ifBlank { cleanTarget }, mergedVideos)
+                if (mergedVideos.isNotEmpty()) {
+                    val archiveHandle = resolvedHandle.ifBlank { cleanTarget }
+                    viewModelScope.launch(Dispatchers.IO) {
+                        prefs.recordAuthorVideos(archiveHandle, mergedVideos)
+                    }
+                }
 
                 val existingAuthor = _uiState.value.profileAuthor
                 val mergedAuthor = res.author.copy(
                     avatarUrl = res.author.avatarUrl.ifBlank { existingAuthor?.avatarUrl.orEmpty() },
                     displayName = res.author.displayName.ifBlank { existingAuthor?.displayName ?: cleanTarget },
+                    secUid = res.author.secUid.ifBlank { existingAuthor?.secUid.orEmpty() },
                     followersCount = maxOf(res.author.followersCount, existingAuthor?.followersCount ?: 0L),
                     followingCount = maxOf(res.author.followingCount, existingAuthor?.followingCount ?: 0L),
                     likesCount = maxOf(res.author.likesCount, existingAuthor?.likesCount ?: 0L),
@@ -934,7 +979,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         isProfileLoading = false,
-                        isProfileLoadingMore = hasMorePages && mergedVideos.isEmpty(),
+                        isProfileLoadingMore = hasMorePages,
                         profileAuthor = mergedAuthor,
                         profileVideos = hydrateLocalFlags(mergedVideos),
                         profileNextCursor = if (hasMorePages) res.nextCursor else null,
@@ -946,7 +991,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     startProfileAutoLoader(mergedAuthor.username.ifBlank { cleanTarget })
                 }
             }.onFailure { err ->
-                val archivedVideos = prefs.getAuthorVideoHistory(cleanTarget)
+                val archivedVideos = withContext(Dispatchers.IO) {
+                    prefs.getAuthorVideoHistory(cleanTarget)
+                }
+                if (sessionToken != profileSessionToken) return@onFailure
+
                 val knownLocalVideos = (
                     _uiState.value.feedVideos +
                         _uiState.value.searchResults +

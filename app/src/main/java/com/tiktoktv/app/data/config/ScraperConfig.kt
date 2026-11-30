@@ -56,8 +56,10 @@ object ScraperConfig {
     const val SEARCH_PAGE_SIZE = 24
     const val CATEGORY_PAGE_SIZE = 15
     const val PROFILE_INITIAL_BATCH_SIZE = 35
-    const val PROFILE_CREATOR_PAGE_SIZE = 30
+    const val PROFILE_CREATOR_PAGE_SIZE = 15
+    const val PROFILE_CREATOR_BATCH_PAGES = 3
     const val PROFILE_WEB_PAGE_SIZE = 35
+    const val PROFILE_WEB_BATCH_PAGES = 4
     const val HYDRATION_CONCURRENCY = 8
     const val WEB_SESSION_TIMEOUT_MS = 16_000L
     const val WEBMSSDK_FALLBACK_URL =
