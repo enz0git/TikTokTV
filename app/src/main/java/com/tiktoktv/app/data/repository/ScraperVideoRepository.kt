@@ -1834,7 +1834,7 @@ class ScraperVideoRepository(
         pendingProfileRefs.remove(keyLower)
         profileExpectedVideoCounts.remove(keyLower)
         profileLoadedVideoIds.remove(keyLower)
-        val compactTag = clean.lowercase().replace(Regex("[^\\p{L}0-9_]"), "")
+        val compactTag = clean.lowercase().replace(Regex("[^\p{L}0-9_]"), "")
         val profileUrl = ScraperConfig.TIKTOK_PROFILE_URL_TEMPLATE.format(urlEncode(clean))
         val preknownSecUid = secUidByUsername[keyLower]
             ?.takeIf { it.isNotBlank() }
