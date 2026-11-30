@@ -67,10 +67,10 @@ object ScraperConfig {
 
     // Region pool prioritized for Bangladesh + South Asia + global mix
     val TRENDING_REGION_POOL: List<String> = listOf(
-        "BD", "IN", "PK", "MY", "ID", "SG", "AE", "US", "GB", "CA", "AU", "JP", "KR", "DE", "FR", "BR"
+        "IT"
     )
     val GLOBAL_MIX_REGION_POOL: List<String> = listOf(
-        "IN", "PK", "MY", "ID", "SG", "AE", "US", "GB", "CA", "AU", "JP", "KR", "BR"
+        "IT"
     )
 
     // HTTP Headers
